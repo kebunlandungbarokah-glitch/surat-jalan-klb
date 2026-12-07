@@ -47,6 +47,7 @@ select,input,textarea{background:var(--in);color:var(--tx);border:1px solid var(
 .toast{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:9px 16px;border-radius:99px;z-index:20;display:none}
 #pa{display:none}.pv{background:#d9d9d9;padding:10px;overflow:auto}
 @media (max-width:760px){.app{flex-direction:column}aside{width:100%;height:auto;position:static;flex-direction:row;overflow-x:auto;padding:8px}.brand,.sv{display:none}aside button{white-space:nowrap}main{padding:12px}}
+pre.sql{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-size:12px;line-height:1.5;margin:0;white-space:pre}
 /* ===== CETAK ===== */
 .sheet{width:210mm;height:296mm;padding:7.5mm 17.5mm 0;background:#fff;page-break-after:always;overflow:hidden;box-sizing:border-box}
 .slip{position:relative;width:174mm;height:141.5mm;border:2px solid #000;margin:0 0 4mm;font:10.5pt "KLB Serif","Times New Roman",Times,serif;color:#000;background:#fff;box-sizing:border-box;overflow:hidden}
@@ -87,6 +88,7 @@ select,input,textarea{background:var(--in);color:var(--tx);border:1px solid var(
 <button data-act="nav" data-v="BDF">🌿 Surat Jalan BDF</button>
 <button data-act="nav" data-v="sched">📅 Master Schedule</button>
 <button data-act="nav" data-v="sopir">🚚 Sopir</button>
+<button data-act="nav" data-v="set" id="nset">⚙️ Sinkronisasi</button>
 <div class="sv" id="sv">Memuat…</div></aside>
 <main id="main"></main></div>
 <div id="pa"></div><div class="toast" id="toast"></div><div id="modal"></div><div id="pvm"></div>
@@ -98,18 +100,93 @@ const $=s=>document.querySelector(s),pad=n=>String(n).padStart(2,'0'),pad3=n=>St
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fd=d=>d?`${d.slice(8,10)} ${MN[+d.slice(5,7)-1]} ${d.slice(0,4)}`:'-';
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-/* ===== Lapisan penyimpanan: ganti API.url dengan endpoint server nanti ===== */
-const KEY='klb_suratjalan_v1';
-/* ===== SUPABASE: isi url & key (anon/publishable) lalu data otomatis sinkron ke tabel klb_state ===== */
-const SB={url:'',key:'',table:'klb_state'}; // url contoh: 'https://xxxx.supabase.co'
-const SBH=()=>({apikey:SB.key,Authorization:'Bearer '+SB.key});
-const API={url:null, // contoh: 'https://domain-anda/api/klb' (GET = ambil semua, PUT = simpan semua)
- async load(){if(SB.url){try{const r=await fetch(SB.url+'/rest/v1/'+SB.table+'?id=eq.1&select=data',{headers:SBH()});const j=await r.json();if(j[0]?.data?.sj)return j[0].data}catch(e){}}if(API.url){try{return await (await fetch(API.url)).json()}catch(e){}}try{const v=localStorage.getItem(KEY);return v?JSON.parse(v):null}catch(e){return null}},
- async save(d){try{localStorage.setItem(KEY,JSON.stringify(d))}catch(e){}if(SB.url){try{await fetch(SB.url+'/rest/v1/'+SB.table+'?on_conflict=id',{method:'POST',headers:{...SBH(),'Content-Type':'application/json',Prefer:'resolution=merge-duplicates'},body:JSON.stringify({id:1,data:d,updated_at:new Date().toISOString()})})}catch(e){}}if(API.url){try{await fetch(API.url,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})}catch(e){}}}};
+const KEY='klb_suratjalan_v1',CKEY='klb_sb_cfg_v1';
+/* ===== SUPABASE: diisi lewat tab "Sinkronisasi" (tidak perlu edit kode). Login email+password, RLS khusus user login. ===== */
+const SB={url:'',key:'',email:'',sess:null,rev:0,dirty:false,conflict:null,state:'',err:'',last:null,ver:0};
+try{const c=JSON.parse(localStorage.getItem(CKEY)||'{}');['url','key','email','sess','rev','dirty'].forEach(k=>{if(c[k]!=null)SB[k]=c[k]})}catch(e){}
+const sbOn=()=>!!(SB.url&&SB.key);
+const sbSave=()=>{try{localStorage.setItem(CKEY,JSON.stringify({url:SB.url,key:SB.key,email:SB.email,sess:SB.sess,rev:SB.rev,dirty:SB.dirty}))}catch(e){}};
+const lsSave=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+const emsg=e=>e&&e.name=='TypeError'?'Tidak ada koneksi / URL salah':(e&&e.message)||String(e);
+async function sbLogin(email,pw){let r,j;
+ try{r=await fetch(SB.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:SB.key,'Content-Type':'application/json'},body:JSON.stringify({email,password:pw})});j=await r.json()}catch(e){throw new Error(emsg(e))}
+ if(!r.ok)throw new Error(j.error_description||j.msg||'Login gagal');
+ SB.sess={at:j.access_token,rt:j.refresh_token,exp:Date.now()+(j.expires_in||3600)*1000};SB.email=email;sbSave()}
+async function sbTok(){const s=SB.sess;if(!s)throw new Error('Belum login – isi email & password di tab Sinkronisasi');
+ if(s.exp-Date.now()>60000)return s.at;
+ SB._rf=SB._rf||(async()=>{try{const r=await fetch(SB.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:SB.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:s.rt})}),j=await r.json();if(!r.ok)throw 0;SB.sess={at:j.access_token,rt:j.refresh_token,exp:Date.now()+(j.expires_in||3600)*1000};sbSave()}catch(e){SB.sess=null;sbSave();throw new Error('Sesi login habis – login ulang di tab Sinkronisasi')}finally{SB._rf=null}})();
+ await SB._rf;return SB.sess.at}
+async function sbReq(path,opt={}){const t=await sbTok();let r;
+ try{r=await fetch(SB.url+path,{...opt,headers:{apikey:SB.key,Authorization:'Bearer '+t,'Content-Type':'application/json',...(opt.headers||{})}})}catch(e){throw new Error(emsg(e))}
+ if(!r.ok){let m='';try{const j=await r.json();m=j.message||j.hint||''}catch(e){}throw new Error(r.status==404?'Tabel klb_state belum dibuat – jalankan SQL setup':r.status==401||r.status==403?'Akses ditolak – login ulang / cek policy RLS':'HTTP '+r.status+(m?' – '+m:''))}
+ return r.json()}
+const sbPull=async()=>(await sbReq('/rest/v1/klb_state?id=eq.1&select=data,rev,updated_at'))[0]||null;
+/* kirim ke server dengan kunci optimis (rev): kalau server sudah berubah dari perangkat lain -> konflik, TIDAK menimpa */
+async function sbSync1(){
+ if(!sbOn()||!SB.dirty||SB.conflict)return;
+ const v=SB.ver;SB.state='sync';ind();
+ try{const hd={Prefer:'return=representation'};
+  let j=await sbReq('/rest/v1/klb_state?id=eq.1&rev=eq.'+SB.rev,{method:'PATCH',headers:hd,body:JSON.stringify({data:S,rev:SB.rev+1,updated_at:new Date().toISOString()})});
+  if(j.length)SB.rev=j[0].rev;
+  else{const cur=await sbPull();
+   if(!cur){j=await sbReq('/rest/v1/klb_state',{method:'POST',headers:hd,body:JSON.stringify({id:1,data:S,rev:1})});SB.rev=j[0].rev}
+   else{SB.conflict=cur;SB.state='conflict';sbSave();ind();return}}
+  if(SB.ver==v)SB.dirty=false;
+  SB.state='ok';SB.err='';SB.last=new Date()
+ }catch(e){SB.state='err';SB.err=emsg(e)}
+ sbSave();ind();
+ if(SB.dirty&&SB.state=='ok')sbSync()}
+/* tarik perubahan dari perangkat lain (hanya kalau tidak ada perubahan lokal yang belum terkirim) */
+async function sbCheck1(){
+ if(!sbOn()||SB.conflict)return;
+ if(SB.dirty)return sbSync1();
+ try{const cur=await sbPull();
+  if(cur&&cur.rev>SB.rev&&cur.data&&cur.data.sj){
+   if(F)return;
+   S=cur.data;S.veh=S.veh||defVeh();SB.rev=cur.rev;lsSave();sbSave();if(ui.view!='set')render();toast('Data diperbarui dari perangkat lain')}
+  SB.state='ok';SB.err='';SB.last=new Date()
+ }catch(e){SB.state='err';SB.err=emsg(e)}
+ sbSave();ind()}
+let sbQ=Promise.resolve();const sbRun=f=>sbQ=sbQ.then(f,f),sbSync=()=>sbRun(sbSync1),sbCheck=()=>sbRun(sbCheck1);
+async function loadAll(){
+ let loc=null;try{const v=localStorage.getItem(KEY);loc=v?JSON.parse(v):null}catch(e){}
+ if(!sbOn())return loc;
+ try{const cur=await sbPull(),has=cur&&cur.data&&cur.data.sj;
+  if(!has){SB.rev=cur?cur.rev:0;if(loc&&loc.sj)SB.dirty=true;return loc}
+  if(SB.dirty&&loc&&loc.sj){if(cur.rev!=SB.rev)SB.conflict=cur;return loc}
+  SB.rev=cur.rev;SB.dirty=false;SB.state='ok';SB.last=new Date();sbSave();
+  try{localStorage.setItem(KEY,JSON.stringify(cur.data))}catch(e){}
+  return cur.data
+ }catch(e){SB.state='err';SB.err=emsg(e);return loc}}
+async function sbConnectWith(url,key,em,pw){
+ if(url!=SB.url){SB.sess=null;SB.rev=0;SB.dirty=false;SB.conflict=null}
+ SB.url=url;SB.key=key;
+ if(em&&pw)await sbLogin(em,pw);
+ const cur=await sbPull(),has=cur&&cur.data&&cur.data.sj;
+ SB.state='ok';SB.err='';SB.last=new Date();
+ if(!has){SB.rev=cur?cur.rev:0;SB.dirty=true;SB.conflict=null;sbSave();ind();sbSync();return'push'}
+ if(S.sj.length&&JSON.stringify(cur.data)!=JSON.stringify(S)){SB.conflict=cur;sbSave();ind();return'conflict'}
+ S=cur.data;S.veh=S.veh||defVeh();SB.rev=cur.rev;SB.dirty=false;SB.conflict=null;lsSave();sbSave();ind();return'pull'}
+function sbUseRemote(){const c=SB.conflict;if(!c)return false;if(!c.data||!c.data.sj){toast('Data di server kosong');return false}
+ S=c.data;S.veh=S.veh||defVeh();SB.rev=c.rev;SB.dirty=false;SB.conflict=null;SB.state='ok';lsSave();sbSave();ind();return true}
+function sbUseLocal(){const c=SB.conflict;if(!c)return;SB.rev=c.rev;SB.dirty=true;SB.ver++;SB.conflict=null;sbSave();ind();sbSync()}
+function sbLabel(){
+ if(!sbOn())return['💾','Lokal saja – belum terhubung Supabase'];
+ if(SB.conflict)return['⚠️','Konflik data – buka tab Sinkronisasi'];
+ if(SB.state=='err')return['⚠️','Gagal sync: '+SB.err+' (data aman di perangkat ini)'];
+ if(SB.dirty||SB.state=='sync')return['⏳','Menyinkronkan…'];
+ return['☁️','Tersinkron'+(SB.last?' '+SB.last.toLocaleTimeString('id-ID'):'')]}
+function ind(){const[e,t]=sbLabel(),a=$('#sv'),b=$('#nset'),c=$('#sbst');
+ if(a)a.textContent=e+' '+t;if(b)b.textContent='⚙️ Sinkronisasi'+(sbOn()?' '+e:'');if(c)c.innerHTML=e+' '+esc(t)}
+function sbStart(){if(sbStart.d)return;sbStart.d=1;
+ window.addEventListener('online',()=>sbSync());
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)sbCheck()});
+ setInterval(()=>{if(sbOn())sbCheck()},30000);
+ if(SB.dirty)sbSync()}
 let S={sj:[],sched:[],meta:{}},F=null;const now=new Date();
 const ui={view:'dash',year:now.getFullYear(),period:now.getMonth()<6?1:2,month:0};
 const months=p=>p==1?[1,2,3,4,5,6]:[7,8,9,10,11,12];
-async function persist(){await API.save(S);$('#sv').textContent='✓ Tersimpan otomatis '+new Date().toLocaleTimeString('id-ID')}
+async function persist(){lsSave();if(sbOn()){SB.dirty=true;SB.ver++;sbSave();clearTimeout(SB.t);SB.t=setTimeout(sbSync,600)}ind()}
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',2600)}
 /* ===== Jadwal: pola bulan/tanggal terkunci, hanya TAHUN yang berubah ===== */
 const UT_PLAN={"Rektorat":[[13,27],[10,24],[10,24],[7,21],[5,19],[2,16,30]],"LPPMP":[[1,15,29],[12,26],[12,26],[9,23],[7,21],[4,18]],"Biro":[[3,17,31],[14,28],[14,28],[11,25],[9,23],[6,20]],"PAU":[[6,20],[3,17],[3,17,31],[14,28],[12,26],[9,23]],"Perbankan":[[6,20],[3,17],[3,17,31],[14,28],[12,26],[9,23]],"Poliklinik":[[6,20],[3,17],[3,17,31],[14,28],[12,26],[9,23]],"Serbaguna":[[6,20],[3,17],[3,17,31],[14,28],[12,26],[9,23]],"LPPMP Lobby":[[6,20],[3,17],[3,17,31],[14,28],[12,26],[9,23]],"Wisma 2&3":[[8,22],[5,19],[5,19],[2,16,30],[14,28],[11,25]],"Pascasarjana":[[8,22],[5,19],[5,19],[2,16,30],[14,28],[11,25]]};
@@ -133,7 +210,7 @@ const filt=()=>{const ys=[...new Set([now.getFullYear()-1,now.getFullYear(),now.
 return `<select data-u="year">${ys.map(y=>`<option ${y==ui.year?'selected':''}>${y}</option>`).join('')}</select><select data-u="period"><option value="1" ${ui.period==1?'selected':''}>Periode 1 (Jan–Jun)</option><option value="2" ${ui.period==2?'selected':''}>Periode 2 (Jul–Des)</option></select>`};
 /* ===== Tampilan ===== */
 function render(){document.querySelectorAll('aside button').forEach(b=>b.classList.toggle('on',b.dataset.v==ui.view));
-$('#main').innerHTML=ui.view=='dash'?vDash():ui.view=='sched'?vSched():ui.view=='sopir'?vSopir():vCat(ui.view)}
+$('#main').innerHTML=ui.view=='dash'?vDash():ui.view=='sched'?vSched():ui.view=='sopir'?vSopir():ui.view=='set'?vSet():vCat(ui.view)}
 function vDash(){return `<h2>Dashboard / Overview Rekap</h2><div class="row">${filt()}<span class="mut">Periode otomatis terdeteksi dari tanggal sistem; bisa diubah manual.</span><span class="sp"></span>${S.sj.length?'':'<button class="btn o" data-act="demo">Isi data contoh UT 2026</button>'}</div><div class="two">${['UT','BDF'].map(c=>{const s=st(c,ui.year,ui.period),pc=s.sc?Math.round(s.real/s.sc*100):0;
 return `<div class="card"><h3>Surat Jalan ${c} – ${ui.year}, Periode ${ui.period}</h3><div class="grid4"><div class="kpi"><b>${s.real}</b><span>Surat jalan</span></div><div class="kpi"><b>${s.sc}</b><span>Jadwal</span></div><div class="kpi"><b>${pc}%</b><span>Capaian</span></div></div>
 <div>Realisasi ${s.real} dari ${s.sc} jadwal (${pc}%)</div><div class="bar"><i style="width:${Math.min(100,pc)}%"></i></div>${chart(c,ui.year,ui.period)}<div class="row" style="margin:10px 0 0"><button class="btn o sm" data-act="nav" data-v="${c}">Buka data ${c}</button></div></div>`}).join('')}</div>`}
@@ -247,8 +324,59 @@ else if(a=='vadd'){S.veh.push({id:uid(),plat:'',sopir:'Asmin',jenis:'Milik sendi
 else if(a=='vdel'){if(cf!=id){cf=id;b.textContent='Yakin?';setTimeout(()=>{cf=null;if(b.isConnected)b.textContent='Hapus'},3000)}else{S.veh=S.veh.filter(v=>v.id!=id);cf=null;persist();render();toast('Kendaraan dihapus')}}
 else if(a=='unlock'){S.meta.locked=false;render()}else if(a=='demo')demo();
 else if(a=='imp'){const f=$('#fi').files[0],t=$('#ptxt').value;if(f){const rd=new FileReader();rd.onload=()=>importSched(rd.result,f.name);rd.readAsText(f)}else if(t.trim())importSched(t);else toast('Pilih file atau tempel data jadwal')}});
-(async()=>{const d=await API.load();if(d&&d.sj){S=d}else{S.veh=defVeh();S.sched=seed();S.meta=SEEDMETA();await persist()}
+/* ===== Tab Sinkronisasi & Backup ===== */
+const SB_SQL=`create table if not exists public.klb_state (
+  id int primary key,
+  data jsonb not null default '{}'::jsonb,
+  rev int not null default 0,
+  updated_at timestamptz not null default now()
+);
+insert into public.klb_state (id, data, rev) values (1, '{}'::jsonb, 0) on conflict (id) do nothing;
+alter table public.klb_state enable row level security;
+grant select, insert, update on public.klb_state to authenticated;
+drop policy if exists "klb_login_rw" on public.klb_state;
+create policy "klb_login_rw" on public.klb_state for all to authenticated using (true) with check (true);`;
+function vSet(){const[e,t]=sbLabel(),c=SB.conflict;
+return `<h2>Sinkronisasi &amp; Backup</h2>
+<div class="card"><h3>Status</h3><div id="sbst">${e} ${esc(t)}</div><p class="mut">Data selalu tersimpan di perangkat ini. Kalau Supabase terhubung, salinannya juga dikirim ke server dan dipakai bersama di semua perangkat yang login dengan akun yang sama.</p></div>
+${c?`<div class="card" style="border-color:#e0a800"><h3>⚠️ Konflik data</h3><p>Data di server (revisi ${esc(c.rev)}${c.updated_at?', '+esc(new Date(c.updated_at).toLocaleString('id-ID')):''}) berbeda dengan data di perangkat ini. Pilih salah satu — sebaiknya unduh backup dulu.</p><div class="row"><button class="btn" data-act="sb-remote">Pakai data server</button><button class="btn d" data-act="sb-local">Timpa server dengan data perangkat ini</button><button class="btn o" data-act="sb-bk">Unduh backup perangkat ini</button></div></div>`:''}
+<div class="card"><h3>Koneksi Supabase</h3><div class="fg">
+<label>Project URL<input id="sb-url" placeholder="https://xxxx.supabase.co" value="${esc(SB.url)}" autocomplete="off"></label>
+<label>Anon / publishable key<input id="sb-key" placeholder="eyJ… atau sb_publishable_…" value="${esc(SB.key)}" autocomplete="off"></label>
+<label>Email akun<input id="sb-em" type="email" value="${esc(SB.email)}" autocomplete="username"></label>
+<label>Password${SB.sess?' (kosongkan kalau tidak ganti)':''}<input id="sb-pw" type="password" autocomplete="current-password"></label></div>
+<div class="row" style="margin:12px 0 0"><button class="btn" data-act="sb-conn">Simpan &amp; Hubungkan</button><button class="btn o" data-act="sb-now">Sync sekarang</button><span class="sp"></span><button class="btn o d" data-act="sb-off" style="color:#c62828;border-color:#c62828;background:none">Putuskan</button></div></div>
+<div class="card"><h3>Backup manual</h3><p class="mut">Unduh salinan semua data (JSON) atau pulihkan dari file backup. Disarankan unduh backup dulu sebelum pertama kali menghubungkan Supabase.</p><div class="row"><button class="btn o" data-act="sb-bk">Unduh backup (.json)</button><input type="file" id="bkf" accept=".json,application/json"><button class="btn o" data-act="sb-imp">Pulihkan dari file</button></div></div>
+<div class="card"><h3>Setup Supabase (sekali saja)</h3><ol style="margin:0 0 10px;padding-left:20px;line-height:1.7"><li>Buat project di supabase.com (paket gratis cukup).</li><li>Buka <b>SQL Editor</b>, tempel SQL di bawah, lalu <b>Run</b>.</li><li>Buka <b>Authentication → Users → Add user</b>, buat 1 akun (email + password, auto-confirm). Lalu matikan pendaftaran publik (pengaturan Sign In / Providers → nonaktifkan <i>Allow new users to sign up</i>) supaya hanya akun itu yang bisa masuk.</li><li>Di <b>Project Settings → API</b> salin <b>Project URL</b> dan <b>anon / publishable key</b>, isi di atas bersama email &amp; password tadi, klik <b>Simpan &amp; Hubungkan</b>.</li><li>Di perangkat lain: buka file ini, isi 4 kolom yang sama.</li></ol>
+<pre class="sql" id="sbsql">${esc(SB_SQL)}</pre><div class="row" style="margin:8px 0 0"><button class="btn o sm" data-act="sb-copy">Salin SQL</button></div>
+<p class="mut" style="margin-top:10px">Anon key memang kelihatan di sumber halaman — itu normal. Yang menjaga data adalah login + policy RLS di atas: tanpa login, server menolak baca/tulis.</p></div>`}
+function sbExport(){const b=new Blob([JSON.stringify({app:'klb-suratjalan',exported:new Date().toISOString(),data:S},null,1)],{type:'application/json'}),a=document.createElement('a');
+ a.href=URL.createObjectURL(b);a.download='backup-suratjalan-'+new Date().toISOString().slice(0,10)+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),3000)}
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-act^="sb-"]');if(!b)return;const a=b.dataset.act;
+ if(a=='sb-conn'){const url=$('#sb-url').value.trim().replace(/\/+$/,''),key=$('#sb-key').value.trim(),em=$('#sb-em').value.trim(),pw=$('#sb-pw').value;
+  if(!/^https:\/\/\S+$/.test(url)||!key){toast('Isi Project URL (https://…) dan anon key');return}
+  if(!SB.sess&&!(em&&pw)){toast('Isi email & password akun Supabase');return}
+  b.disabled=true;toast('Menghubungkan…');
+  try{const r=await sbConnectWith(url,key,em,pw);
+   toast(r=='push'?'Terhubung – data perangkat ini dikirim ke server':r=='pull'?'Terhubung – data server dimuat':'Terhubung – ada konflik, pilih versi data');
+   if(r=='pull')render()}
+  catch(x){SB.state='err';SB.err=emsg(x);sbSave();ind();toast(emsg(x))}
+  b.disabled=false;if(ui.view=='set')render()}
+ else if(a=='sb-now'){if(!sbOn()){toast('Belum terhubung ke Supabase');return}await sbCheck();ind();toast(SB.conflict?'Ada konflik data':SB.state=='ok'?'Tersinkron':'Gagal: '+SB.err)}
+ else if(a=='sb-remote'){if(sbUseRemote()){render();toast('Memakai data server')}}
+ else if(a=='sb-local'){if(confirm('Data di server akan DITIMPA dengan data perangkat ini. Lanjut?')){sbUseLocal();render();toast('Mengirim data perangkat ini ke server…')}}
+ else if(a=='sb-off'){if(!confirm('Putuskan koneksi Supabase? Data di perangkat ini tetap ada, hanya tidak disinkronkan lagi.'))return;
+  SB.url=SB.key=SB.email='';SB.sess=null;SB.rev=0;SB.dirty=false;SB.conflict=null;SB.state='';SB.err='';sbSave();ind();render();toast('Koneksi diputus')}
+ else if(a=='sb-bk'){sbExport();toast('Backup diunduh')}
+ else if(a=='sb-copy'){const t=SB_SQL;try{await navigator.clipboard.writeText(t);toast('SQL disalin')}catch(x){const r=document.createRange();r.selectNodeContents($('#sbsql'));const s=getSelection();s.removeAllRanges();s.addRange(r);toast('Teks SQL terpilih – tekan Ctrl+C')}}
+ else if(a=='sb-imp'){const f=$('#bkf').files[0];if(!f){toast('Pilih file backup dulu');return}
+  const rd=new FileReader();rd.onload=()=>{let d;try{const j=JSON.parse(rd.result);d=j.data||j}catch(x){}
+   if(!d||!Array.isArray(d.sj)){toast('File backup tidak valid');return}
+   if(!confirm('Ganti SEMUA data di perangkat ini dengan isi backup ('+d.sj.length+' surat jalan)?'))return;
+   S=d;S.veh=S.veh||defVeh();S.sched=S.sched||[];S.meta=S.meta||SEEDMETA();persist();render();toast('Backup dipulihkan')};rd.readAsText(f)}
+});
+(async()=>{const d=await loadAll();if(d&&d.sj){S=d}else{S.veh=defVeh();S.sched=seed();S.meta=SEEDMETA();await persist()}
 if(!S.meta||!S.meta.sv||S.meta.sv<2){if(!S.meta?.file||/^Bawaan/.test(S.meta.file)||!S.sched.length){S.sched=seed();S.meta=SEEDMETA();await persist()}}
-S.veh=S.veh||defVeh();if(!S.imp){importUT();await persist()}$('#sv').textContent='✓ Data dimuat';render()})();
+S.veh=S.veh||defVeh();if(!S.imp){if(S.sj.some(r=>r.cat=='UT'&&r.tgl.startsWith('2026')))S.imp=1;else importUT();await persist()}ind();render();sbStart();if(SB.conflict)toast('Ada konflik data – buka tab Sinkronisasi')})();
 window.onafterprint=()=>{$('#pa').innerHTML=''};
 </script></body></html>

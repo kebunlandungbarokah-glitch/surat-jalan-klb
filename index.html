@@ -110,7 +110,7 @@ const lsSave=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
 const emsg=e=>e&&e.name=='TypeError'?'Tidak ada koneksi / URL salah':(e&&e.message)||String(e);
 async function sbLogin(email,pw){let r,j;
  try{r=await fetch(SB.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:SB.key,'Content-Type':'application/json'},body:JSON.stringify({email,password:pw})});j=await r.json()}catch(e){throw new Error(emsg(e))}
- if(!r.ok)throw new Error(j.error_description||j.msg||'Login gagal');
+ if(!r.ok)throw new Error(j.error_description||j.msg||j.message||('Login gagal (HTTP '+r.status+')'));
  SB.sess={at:j.access_token,rt:j.refresh_token,exp:Date.now()+(j.expires_in||3600)*1000};SB.email=email;sbSave()}
 async function sbTok(){const s=SB.sess;if(!s)throw new Error('Belum login – isi email & password di tab Sinkronisasi');
  if(s.exp-Date.now()>60000)return s.at;
@@ -123,7 +123,7 @@ async function sbReq(path,opt={}){const t=await sbTok();let r;
 const sbPull=async()=>(await sbReq('/rest/v1/klb_state?id=eq.1&select=data,rev,updated_at'))[0]||null;
 /* kirim ke server dengan kunci optimis (rev): kalau server sudah berubah dari perangkat lain -> konflik, TIDAK menimpa */
 async function sbSync1(){
- if(!sbOn()||!SB.dirty||SB.conflict)return;
+ if(!sbOn()||!SB.sess||!SB.dirty||SB.conflict)return;
  const v=SB.ver;SB.state='sync';ind();
  try{const hd={Prefer:'return=representation'};
   let j=await sbReq('/rest/v1/klb_state?id=eq.1&rev=eq.'+SB.rev,{method:'PATCH',headers:hd,body:JSON.stringify({data:S,rev:SB.rev+1,updated_at:new Date().toISOString()})});
@@ -138,7 +138,7 @@ async function sbSync1(){
  if(SB.dirty&&SB.state=='ok')sbSync()}
 /* tarik perubahan dari perangkat lain (hanya kalau tidak ada perubahan lokal yang belum terkirim) */
 async function sbCheck1(){
- if(!sbOn()||SB.conflict)return;
+ if(!sbOn()||!SB.sess||SB.conflict)return;
  if(SB.dirty)return sbSync1();
  try{const cur=await sbPull();
   if(cur&&cur.rev>SB.rev&&cur.data&&cur.data.sj){
@@ -172,6 +172,7 @@ function sbUseRemote(){const c=SB.conflict;if(!c)return false;if(!c.data||!c.dat
 function sbUseLocal(){const c=SB.conflict;if(!c)return;SB.rev=c.rev;SB.dirty=true;SB.ver++;SB.conflict=null;sbSave();ind();sbSync()}
 function sbLabel(){
  if(!sbOn())return['💾','Lokal saja – belum terhubung Supabase'];
+ if(!SB.sess)return['🔒','Belum login – '+(SB.err&&!/Belum login/.test(SB.err)?SB.err+'. ':'')+'isi email & password lalu klik Simpan & Hubungkan'];
  if(SB.conflict)return['⚠️','Konflik data – buka tab Sinkronisasi'];
  if(SB.state=='err')return['⚠️','Gagal sync: '+SB.err+' (data aman di perangkat ini)'];
  if(SB.dirty||SB.state=='sync')return['⏳','Menyinkronkan…'];
@@ -239,7 +240,10 @@ $('#modal').innerHTML=`<div class="ov"><div class="mb"><h3>${F.isNew?'Buat':'Edi
 <h3 style="margin-top:14px">Schedule &amp; Realita Pengiriman</h3><div class="fg"><label>Schedule Pengiriman (dari master jadwal)<select data-f="sched" id="schedsel"></select></label>${f('real','Realita – Tanggal Aktual','date')}</div>
 <div class="row" style="margin:16px 0 0"><span class="sp"></span><button class="btn o" data-act="pvform">Preview Surat</button><button class="btn o" data-act="close">Batal</button><button class="btn" data-act="save">Simpan</button></div></div></div>`;itemsUI();dlUI();schedUI()}
 function itemsUI(){$('#items').innerHTML=F.items.map((it,i)=>`<div class="irow"><input data-i="${i}" data-k="nama" placeholder="Nama barang" value="${esc(it.nama)}"><input data-i="${i}" data-k="qty" type="number" min="0" placeholder="Qty" value="${esc(it.qty)}"><input data-i="${i}" data-k="sat" placeholder="Satuan" value="${esc(it.sat)}"><input data-i="${i}" data-k="ket" placeholder="Keterangan" value="${esc(it.ket||'')}"><button class="btn o sm" data-act="delrow" data-i="${i}">✕</button></div>`).join('')}
-function dlUI(){$('#dl').innerHTML=[...new Set([...(DEFGD[F.cat]||[]),...S.sched.filter(s=>s.cat==F.cat).map(s=>s.g),...S.sj.filter(r=>r.cat==F.cat).map(r=>r.gedung)])].map(g=>`<option value="${esc(g)}">`).join('')}
+const URUT=['Serbaguna','Kualitas','Perbankan','Poliklinik','LPPMP Lobby','PAU','Wisma 2&3','Pascasarjana','Rektorat','LPPMP','Biro'];
+function dlUI(){const u=F.cat=='UT',ix=g=>URUT.findIndex(x=>x.toLowerCase()==String(g).trim().toLowerCase()),L=[...new Set([...(DEFGD[F.cat]||[]),...(u?URUT:[]),...S.sched.filter(s=>s.cat==F.cat).map(s=>s.g),...S.sj.filter(r=>r.cat==F.cat).map(r=>r.gedung)].filter(Boolean))].filter((g,i,a)=>a.findIndex(h=>String(h).trim().toLowerCase()==String(g).trim().toLowerCase())==i);
+if(u)L.sort((a,b)=>(ix(a)+1||99)-(ix(b)+1||99)||String(a).localeCompare(b));
+$('#dl').innerHTML=L.map(g=>{const i=u?ix(g):-1;return `<option value="${esc(g)}"${i>=0?` label="${i+1}. ${esc(g)}"`:''}>`}).join('')}
 function schedUI(){const o=schedFor(F.cat,+F.tgl.slice(0,4)||ui.year).filter(s=>s.g.toLowerCase()==F.gedung.trim().toLowerCase()).map(s=>s.date);
 if(!o.includes(F.sched))F.sched=F.tgl&&o.length?o.reduce((a,b)=>Math.abs(new Date(b)-new Date(F.tgl))<Math.abs(new Date(a)-new Date(F.tgl))?b:a):'';
 $('#schedsel').innerHTML='<option value="">— di luar jadwal —</option>'+o.map(d=>`<option value="${d}" ${d==F.sched?'selected':''}>${fd(d)}</option>`).join('');autoSt()}
@@ -353,15 +357,15 @@ ${c?`<div class="card" style="border-color:#e0a800"><h3>⚠️ Konflik data</h3>
 function sbExport(){const b=new Blob([JSON.stringify({app:'klb-suratjalan',exported:new Date().toISOString(),data:S},null,1)],{type:'application/json'}),a=document.createElement('a');
  a.href=URL.createObjectURL(b);a.download='backup-suratjalan-'+new Date().toISOString().slice(0,10)+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),3000)}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-act^="sb-"]');if(!b)return;const a=b.dataset.act;
- if(a=='sb-conn'){const url=$('#sb-url').value.trim().replace(/\/+$/,''),key=$('#sb-key').value.trim(),em=$('#sb-em').value.trim(),pw=$('#sb-pw').value;
+ if(a=='sb-conn'){const url=$('#sb-url').value.trim().replace(/\/(rest|auth)\/v1.*$/i,'').replace(/\/+$/,''),key=$('#sb-key').value.trim(),em=$('#sb-em').value.trim(),pw=$('#sb-pw').value;
   if(!/^https:\/\/\S+$/.test(url)||!key){toast('Isi Project URL (https://…) dan anon key');return}
   if(!SB.sess&&!(em&&pw)){toast('Isi email & password akun Supabase');return}
   b.disabled=true;toast('Menghubungkan…');
   try{const r=await sbConnectWith(url,key,em,pw);
    toast(r=='push'?'Terhubung – data perangkat ini dikirim ke server':r=='pull'?'Terhubung – data server dimuat':'Terhubung – ada konflik, pilih versi data');
-   if(r=='pull')render()}
+   render()}
   catch(x){SB.state='err';SB.err=emsg(x);sbSave();ind();toast(emsg(x))}
-  b.disabled=false;if(ui.view=='set')render()}
+  b.disabled=false}
  else if(a=='sb-now'){if(!sbOn()){toast('Belum terhubung ke Supabase');return}await sbCheck();ind();toast(SB.conflict?'Ada konflik data':SB.state=='ok'?'Tersinkron':'Gagal: '+SB.err)}
  else if(a=='sb-remote'){if(sbUseRemote()){render();toast('Memakai data server')}}
  else if(a=='sb-local'){if(confirm('Data di server akan DITIMPA dengan data perangkat ini. Lanjut?')){sbUseLocal();render();toast('Mengirim data perangkat ini ke server…')}}
